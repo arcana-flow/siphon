@@ -7,8 +7,8 @@ use crate::background::{
 use crate::cli::{Cli, Command, CreatorCommand, JobCommand, PresetCommand, UploadCommand};
 use crate::domain::{Timestamp, UploadStatus};
 use crate::download::{
-    DownloadExecutionOptions, DownloadTarget, execute_resolved_download_with_tracking,
-    resolve_download_request,
+    DownloadExecutionOptions, DownloadExecutionReport, DownloadOutcome, DownloadPlanInput,
+    DownloadRequest, DownloadTarget, complete_download, resolve_download_request,
 };
 use crate::error::{AppError, BackgroundError, DownloadError, StorageError};
 use crate::jobs::{ExecutionMode, OperationSlot};
@@ -178,24 +178,7 @@ fn execute_refresh(
         Ok(policy) => policy,
         Err(err) => return CommandExecution::err(err.into()),
     };
-    let _reservation_guard = match services.storage.job_store() {
-        Some(job_store) => match acquire_reservation_with_reconcile(
-            job_store,
-            services.storage.database_path(),
-            OperationSlot::Refresh,
-        ) {
-            Ok(guard) => Some(guard),
-            Err(err) => return CommandExecution::err(err),
-        },
-        None => None,
-    };
-
-    let summary = match refresh_creators(
-        services.storage,
-        services.refresh_source,
-        args.creator_id,
-        policy,
-    ) {
+    let summary = match refresh_foreground(services, args.creator_id, policy) {
         Ok(summary) => summary,
         Err(err) => return CommandExecution::err(err),
     };
@@ -203,6 +186,30 @@ fn execute_refresh(
         Ok(()) => CommandExecution::ok(CommandResult::Refreshed(summary)),
         Err(err) => CommandExecution::partial(CommandResult::Refreshed(summary), err),
     }
+}
+
+pub(crate) fn refresh_foreground(
+    services: &AppServices<'_>,
+    creator_id: Option<crate::domain::CreatorId>,
+    policy: crate::refresh::RefreshCookiePolicy,
+) -> Result<crate::refresh::RefreshSummary, AppError> {
+    let _reservation_guard = services
+        .storage
+        .job_store()
+        .map(|job_store| {
+            acquire_reservation_with_reconcile(
+                job_store,
+                services.storage.database_path(),
+                OperationSlot::Refresh,
+            )
+        })
+        .transpose()?;
+    refresh_creators(
+        services.storage,
+        services.refresh_source,
+        creator_id,
+        policy,
+    )
 }
 
 fn execute_upload(
@@ -232,19 +239,39 @@ fn execute_download_command(
         return Ok(CommandResult::JobStarted(job));
     }
 
-    let plan = args.to_plan_input()?;
-    let mut request = resolve_download_request(services.storage, plan)?;
+    download_foreground(
+        services.storage,
+        args.to_plan_input()?,
+        |request, tracking| {
+            services
+                .downloader
+                .download_with_tracking(request, download_options, tracking, &mut |_| {})
+                .map(|outcome| (outcome, Ok(())))
+        },
+    )
+    .map(CommandResult::Downloaded)
+}
+
+pub(crate) fn download_foreground(
+    storage: &dyn Storage,
+    plan: DownloadPlanInput,
+    run: impl FnOnce(
+        &DownloadRequest,
+        Option<&ProcessTrackerConfig>,
+    ) -> Result<(DownloadOutcome, std::io::Result<()>), DownloadError>,
+) -> Result<DownloadExecutionReport, AppError> {
+    let mut request = resolve_download_request(storage, plan)?;
     request.validate()?;
 
-    let db_path = services.storage.database_path();
-    let (_reservation_guard, tracking) = match (&request.target, services.storage.job_store()) {
+    let db_path = storage.database_path();
+    let (_reservation_guard, tracking) = match (&request.target, storage.job_store()) {
         (DownloadTarget::PendingUpload { upload }, Some(job_store)) => {
             let guard = acquire_reservation_with_reconcile(
                 job_store,
                 db_path,
                 OperationSlot::UploadDownload(upload.id),
             )?;
-            let current = services.storage.get_upload(upload.id)?;
+            let current = storage.get_upload(upload.id)?;
             if current.status != UploadStatus::Pending {
                 return Err(StorageError::UploadNotPending {
                     upload_id: upload.id,
@@ -265,13 +292,8 @@ fn execute_download_command(
         _ => (None, None),
     };
 
-    let report = execute_resolved_download_with_tracking(
-        services.storage,
-        services.downloader,
-        request,
-        download_options,
-        tracking.as_ref(),
-    )?;
+    let (outcome, output_result) = run(&request, tracking.as_ref())?;
+    let report = complete_download(storage, request, outcome)?;
     if !report.outcome.succeeded {
         let message = match &report.request.target {
             DownloadTarget::DirectUrl { url } => {
@@ -290,7 +312,9 @@ fn execute_download_command(
         }));
     }
 
-    Ok(CommandResult::Downloaded(report))
+    output_result
+        .map_err(|err| DownloadError::Io(format!("failed to write downloader output: {err}")))?;
+    Ok(report)
 }
 
 fn execute_job(command: JobCommand, storage: &dyn Storage) -> Result<CommandResult, AppError> {

@@ -575,6 +575,20 @@ impl Downloader for YtDlpDownloader {
         tracking: Option<&ProcessTrackerConfig>,
         on_progress: &mut dyn FnMut(DownloadProgress),
     ) -> Result<DownloadOutcome, DownloadError> {
+        self.run(request, options, tracking, on_progress, None)
+            .map(|(outcome, _)| outcome)
+    }
+}
+
+impl YtDlpDownloader {
+    pub(crate) fn run(
+        &self,
+        request: &DownloadRequest,
+        options: DownloadExecutionOptions,
+        tracking: Option<&ProcessTrackerConfig>,
+        on_progress: &mut dyn FnMut(DownloadProgress),
+        output: Option<DownloadOutput<'_>>,
+    ) -> Result<(DownloadOutcome, io::Result<()>), DownloadError> {
         request.validate()?;
         let effective_working_dir = self.resolve_effective_working_dir()?;
         if options.refuse_media_to_stdout {
@@ -583,7 +597,8 @@ impl Downloader for YtDlpDownloader {
         let forwarded = request.forward_args();
         let mode = InvocationMode::from_args(&forwarded);
         let attach_manifest = !has_info_only_exit_flag(&forwarded);
-        let emit_progress = matches!(options.stream_mode, DownloadStreamMode::CaptureSilent);
+        let emit_progress =
+            output.is_none() && matches!(options.stream_mode, DownloadStreamMode::CaptureSilent);
         let include_progress_template =
             emit_progress && attach_manifest && !has_user_progress_override(&forwarded);
 
@@ -607,8 +622,12 @@ impl Downloader for YtDlpDownloader {
             });
         }
 
-        let _ = io::stdout().flush();
-        let _ = io::stderr().flush();
+        let embedded = output.is_some();
+        if !embedded {
+            let _ = io::stdout().flush();
+            let _ = io::stderr().flush();
+        }
+        let DownloadOutput { stdout, stderr } = output.unwrap_or_default();
 
         // Pass each argument directly without invoking a shell.
         let (inherit_stdin, pipe_stdout, create_no_window) = match options.stream_mode {
@@ -647,46 +666,64 @@ impl Downloader for YtDlpDownloader {
         let child_stderr = child.take_stderr();
         let mut tracker = DownloadProgressTracker::new(DownloadStage::Resolving);
 
-        let (status, stdout_attribution_paths, stdout_fallback_err, stderr_captured) =
-            thread::scope(|scope| {
-                let (line_tx, line_rx) = if emit_progress {
-                    let (tx, rx) = mpsc::channel::<String>();
-                    (Some(tx), Some(rx))
-                } else {
-                    (None, None)
-                };
+        let (
+            status,
+            stdout_attribution_paths,
+            stdout_fallback_err,
+            stderr_captured,
+            stdout_error,
+            stderr_error,
+        ) = thread::scope(|scope| {
+            let (line_tx, line_rx) = if emit_progress {
+                let (tx, rx) = mpsc::channel::<String>();
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
 
-                let stdout_tx = line_tx.clone();
-                let stdout_handle = child_stdout.map(|reader| {
-                    scope.spawn(move || {
-                        stream_stdout_with_attribution(reader, stdout_target, stdout_tx)
-                    })
-                });
-                let stderr_tx = line_tx;
-                let stderr_handle = child_stderr.map(|reader| {
-                    scope
-                        .spawn(move || stream_and_capture_stderr(reader, forward_stderr, stderr_tx))
-                });
+            let stdout_tx = line_tx.clone();
+            let stdout_handle = child_stdout.map(|reader| {
+                scope.spawn(move || {
+                    stream_stdout_with_attribution(reader, stdout_target, stdout_tx, stdout)
+                })
+            });
+            let stderr_tx = line_tx;
+            let stderr_handle = child_stderr.map(|reader| {
+                scope.spawn(move || {
+                    stream_and_capture_stderr(reader, forward_stderr, stderr_tx, stderr)
+                })
+            });
 
-                if let Some(rx) = line_rx {
-                    while let Ok(line) = rx.recv() {
-                        if let Some(next) = tracker.observe_line(&line) {
-                            on_progress(next);
-                        }
+            if let Some(rx) = line_rx {
+                while let Ok(line) = rx.recv() {
+                    if let Some(next) = tracker.observe_line(&line) {
+                        on_progress(next);
                     }
                 }
+            }
 
-                let status_res = child.wait();
-                let (attr_paths, last_stdout_err) = match stdout_handle {
-                    Some(handle) => handle.join().unwrap_or_default(),
-                    None => (Vec::new(), String::new()),
-                };
-                let captured_stderr = match stderr_handle {
-                    Some(handle) => handle.join().unwrap_or_default(),
-                    None => String::new(),
-                };
-                (status_res, attr_paths, last_stdout_err, captured_stderr)
-            });
+            let status_res = child.wait();
+            let (attr_paths, last_stdout_err, stdout_error) = match stdout_handle {
+                Some(handle) => handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                None => (Vec::new(), String::new(), Ok(())),
+            };
+            let (captured_stderr, stderr_error) = match stderr_handle {
+                Some(handle) => handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                None => (String::new(), Ok(())),
+            };
+            (
+                status_res,
+                attr_paths,
+                last_stdout_err,
+                captured_stderr,
+                stdout_error,
+                stderr_error,
+            )
+        });
 
         drop(child_guard);
 
@@ -706,6 +743,8 @@ impl Downloader for YtDlpDownloader {
             });
         }
 
+        let output_result = stdout_error.and(stderr_error);
+
         if emit_progress {
             on_progress(DownloadProgress {
                 stage: DownloadStage::Verifying,
@@ -715,10 +754,13 @@ impl Downloader for YtDlpDownloader {
         }
 
         if !mode.expects_artifacts() {
-            return Ok(DownloadOutcome {
-                succeeded: true,
-                confirmed_artifacts: Vec::new(),
-            });
+            return Ok((
+                DownloadOutcome {
+                    succeeded: true,
+                    confirmed_artifacts: Vec::new(),
+                },
+                output_result,
+            ));
         }
 
         let manifest_contents = match &manifest_guard {
@@ -741,10 +783,13 @@ impl Downloader for YtDlpDownloader {
             &stdout_attribution_paths,
         );
 
-        Ok(DownloadOutcome {
-            succeeded: true,
-            confirmed_artifacts,
-        })
+        Ok((
+            DownloadOutcome {
+                succeeded: true,
+                confirmed_artifacts,
+            },
+            output_result,
+        ))
     }
 }
 
@@ -852,6 +897,14 @@ pub fn execute_resolved_download_with_tracking(
     tracking: Option<&ProcessTrackerConfig>,
 ) -> Result<DownloadExecutionReport, AppError> {
     let outcome = downloader.download_with_tracking(&request, options, tracking, &mut |_| {})?;
+    complete_download(storage, request, outcome)
+}
+
+pub(crate) fn complete_download(
+    storage: &dyn Storage,
+    request: DownloadRequest,
+    outcome: DownloadOutcome,
+) -> Result<DownloadExecutionReport, AppError> {
     let marked_downloaded = match &request.target {
         DownloadTarget::PendingUpload { upload } if outcome.should_mark_downloaded() => {
             storage.mark_upload_downloaded(upload.id)?;
@@ -1414,7 +1467,9 @@ fn stream_stdout_with_attribution<R: Read>(
     mut reader: R,
     forward_target: StdoutForwardTarget,
     line_tx: Option<mpsc::Sender<String>>,
-) -> (Vec<PathBuf>, String) {
+    mut output: Option<&mut (dyn Write + Send)>,
+) -> (Vec<PathBuf>, String, io::Result<()>) {
+    let mut write_result = Ok(());
     const MAX_ATTR_PATHS: usize = 1024;
     const MAX_LINE_BYTES: usize = 8192;
 
@@ -1428,6 +1483,7 @@ fn stream_stdout_with_attribution<R: Read>(
             Ok(0) => break,
             Ok(n) => {
                 let chunk = &buf[..n];
+                forward_chunk(&mut output, &mut write_result, chunk);
                 match forward_target {
                     StdoutForwardTarget::Stdout => {
                         let mut stdout = io::stdout().lock();
@@ -1468,7 +1524,7 @@ fn stream_stdout_with_attribution<R: Read>(
             line_tx.as_ref(),
         );
     }
-    (paths, last_non_empty)
+    (paths, last_non_empty, finish_output(output, write_result))
 }
 
 fn process_streamed_stdout_line(
@@ -1501,7 +1557,9 @@ fn stream_and_capture_stderr<R: Read>(
     mut reader: R,
     forward_to_stderr: bool,
     line_tx: Option<mpsc::Sender<String>>,
-) -> String {
+    mut output: Option<&mut (dyn Write + Send)>,
+) -> (String, io::Result<()>) {
+    let mut write_result = Ok(());
     const MAX_CAPTURE_BYTES: usize = 64 * 1024;
     const MAX_LINE_BYTES: usize = 8192;
     let mut captured = Vec::new();
@@ -1512,6 +1570,7 @@ fn stream_and_capture_stderr<R: Read>(
             Ok(0) => break,
             Ok(n) => {
                 let chunk = &buf[..n];
+                forward_chunk(&mut output, &mut write_result, chunk);
                 if forward_to_stderr {
                     let mut stderr = io::stderr().lock();
                     let _ = stderr.write_all(chunk);
@@ -1548,7 +1607,10 @@ fn stream_and_capture_stderr<R: Read>(
             let _ = tx.send(line);
         }
     }
-    String::from_utf8_lossy(&captured).into_owned()
+    (
+        String::from_utf8_lossy(&captured).into_owned(),
+        finish_output(output, write_result),
+    )
 }
 
 struct DownloadProgressTracker {
@@ -2961,6 +3023,38 @@ fn parse_stdout_artifact_line(raw_line: &str) -> Option<PathBuf> {
         return non_empty_path(unquote_yt_dlp_path(rest));
     }
     None
+}
+
+/// Destinations for yt-dlp output. Absent destinations discard the corresponding stream.
+#[derive(Default)]
+pub struct DownloadOutput<'a> {
+    /// Writer for child stdout, including media when requested through yt-dlp arguments.
+    pub stdout: Option<&'a mut (dyn Write + Send)>,
+    /// Writer for child stderr.
+    pub stderr: Option<&'a mut (dyn Write + Send)>,
+}
+
+fn forward_chunk(
+    output: &mut Option<&mut (dyn Write + Send)>,
+    result: &mut io::Result<()>,
+    chunk: &[u8],
+) {
+    if result.is_ok()
+        && let Some(writer) = output
+    {
+        *result = writer.write_all(chunk);
+    }
+}
+
+fn finish_output(
+    output: Option<&mut (dyn Write + Send)>,
+    result: io::Result<()>,
+) -> io::Result<()> {
+    result?;
+    if let Some(writer) = output {
+        writer.flush()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

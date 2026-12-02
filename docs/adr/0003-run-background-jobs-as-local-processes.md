@@ -13,3 +13,5 @@ Job states are `running`, `succeeded`, `failed`, and `interrupted`. Refresh prog
 A status lookup or conflicting submission marks a job `interrupted` and releases its concurrency slot when the old execution process is confirmed gone. A lack of recent progress leaves the job running because a valid execution may be waiting on network or file processing.
 
 Tracked `yt-dlp` launches fail closed if child tracking cannot be established before the downloader image starts executing. On Linux, macOS, and Windows, background jobs track the detached worker session/job tree, while managed foreground upload downloads keep the terminal's foreground process group on Unix so interactive TTY reads and `Ctrl-C` behave natively while tracking the direct `yt-dlp` child identity (and containing descendants via Win32 Job Objects on Windows).
+
+The Rust library exposes synchronous operations. Embedding applications own background scheduling, job IDs, progress reporting, and job status queries. Library operations participate in the same per-database reservations as CLI operations, including when an embedding application schedules them on its own threads.

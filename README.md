@@ -48,6 +48,39 @@ Both `refresh` and `download` accept `--cookies <FILE>` (a Netscape-format cooki
 
 Refresh can remember a default cookie source with `--save-cookies`, clear it with `--clear-cookies`, or bypass it for one run with `--no-cookies`. Downloads use a cookie source only when explicitly selected for that invocation. The refresh default does not carry over to downloads.
 
+
+## Use Siphon from Rust
+
+Add one of these entries under `[dependencies]` in your Cargo manifest:
+
+```toml
+# Git dependency. Replace vX.Y.Z with a release tag that includes the library API.
+siphon = { git = "https://github.com/arcana-flow/siphon.git", tag = "vX.Y.Z" }
+```
+
+```toml
+# Local checkout.
+siphon = { path = "../siphon" }
+```
+
+```rust
+use siphon::{Siphon, refresh::RefreshCookiePolicy};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let siphon = Siphon::open("siphon.db")?;
+    let summary = siphon.refresh(None, RefreshCookiePolicy::UseSavedDefault)?;
+    println!("{:?}", summary.outcomes);
+    Ok(())
+}
+```
+
+`Siphon` provides synchronous operations for followed creators, refresh, pending
+uploads, download presets, cookie preferences, and downloads. Download calls use
+`yt-dlp` from `PATH`. Use `download_with_output` to route stdout and stderr
+independently to writers. Embedding applications own task scheduling and status.
+See the [Rust library design](docs/rust-library.md) for database and concurrency behavior.
+
+
 ## Installation and releases
 
 Pre-built standalone binary archives are published on [GitHub Releases](https://github.com/arcana-flow/siphon/releases) for stable release tags (`vX.Y.Z`).

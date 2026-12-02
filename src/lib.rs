@@ -21,3 +21,7 @@ pub mod output;
 pub mod platform;
 pub mod refresh;
 pub mod storage;
+
+mod client;
+pub use client::Siphon;
+pub use download::DownloadOutput;

@@ -82,9 +82,9 @@ pub enum DownloadTarget {
         /// User-supplied media or playlist URL.
         url: String,
     },
-    /// Pending upload invocation (`siphon download --upload <ID>`).
-    PendingUpload {
-        /// Pending upload record to download and potentially mark as `downloaded`.
+    /// Tracked upload invocation (`siphon download --upload <ID>`).
+    TrackedUpload {
+        /// Tracked upload record to download and potentially mark as `downloaded`.
         upload: Upload,
     },
 }
@@ -95,24 +95,26 @@ impl DownloadTarget {
     pub fn url(&self) -> &str {
         match self {
             Self::DirectUrl { url } => url,
-            Self::PendingUpload { upload } => &upload.url,
+            Self::TrackedUpload { upload } => &upload.url,
         }
     }
 
-    /// Returns `true` when this download is tied to a pending upload.
+    /// Returns `true` when this download is tied to a tracked upload.
     #[must_use]
-    pub const fn is_pending_upload(&self) -> bool {
-        matches!(self, Self::PendingUpload { .. })
+    pub const fn is_tracked_upload(&self) -> bool {
+        matches!(self, Self::TrackedUpload { .. })
     }
 }
 
-/// User target input prior to resolving pending upload records from storage.
+/// User target input prior to resolving tracked upload records from storage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DownloadTargetInput {
     /// Direct URL supplied on the CLI.
     Url(String),
     /// Local upload ID supplied via `--upload <ID>`.
     Upload(UploadId),
+    /// Explicit replacement of a downloaded upload.
+    Redownload(UploadId),
 }
 
 /// How preset arguments are chosen for a `siphon download` invocation.
@@ -142,7 +144,7 @@ pub struct DownloadPlanInput {
 /// Fully resolved request passed to a [`Downloader`] implementation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadRequest {
-    /// Target URL or pending upload.
+    /// Target URL or tracked upload.
     pub target: DownloadTarget,
     /// Resolved preset name, or `None` when `--no-preset` was specified.
     pub preset_name: Option<PresetName>,
@@ -154,6 +156,8 @@ pub struct DownloadRequest {
     pub cookies: Option<CookieSource>,
 }
 
+mod replacement;
+pub use replacement::Replacement;
 impl DownloadRequest {
     /// Returns `[preset_args..., extra_args...]` in the exact forwarding order required by README.
     #[must_use]
@@ -188,7 +192,7 @@ impl DownloadRequest {
                 }
             }
         }
-        if self.target.is_pending_upload() {
+        if self.target.is_tracked_upload() {
             // Ensure `--upload <ID>` remains single-upload even if presets or ambient configs
             // specify playlists or external targets.
             args.push("--ignore-config".to_owned());
@@ -213,7 +217,7 @@ impl DownloadRequest {
         for arg in &self.extra_args {
             ensure_no_nul("extra argument", arg)?;
         }
-        if self.target.is_pending_upload() {
+        if self.target.is_tracked_upload() {
             validate_single_target_slice(&self.preset_args, "preset")?;
             validate_single_target_slice(&self.extra_args, "command-line")?;
         }
@@ -533,7 +537,7 @@ impl YtDlpDownloader {
             argv.push(OsString::from(arg));
         }
         argv.extend(cookie_args);
-        if request.target.is_pending_upload() {
+        if request.target.is_tracked_upload() {
             argv.push(OsString::from("--ignore-config"));
             argv.push(OsString::from("--no-playlist"));
         }
@@ -594,6 +598,9 @@ impl YtDlpDownloader {
         if options.refuse_media_to_stdout {
             ensure_no_media_to_stdout(request, &effective_working_dir)?;
         }
+        let mut staged_request = request.clone();
+        let replacement = Replacement::prepare(&mut staged_request, &effective_working_dir)?;
+        let request = &staged_request;
         let forwarded = request.forward_args();
         let mode = InvocationMode::from_args(&forwarded);
         let attach_manifest = !has_info_only_exit_flag(&forwarded);
@@ -631,7 +638,7 @@ impl YtDlpDownloader {
 
         // Pass each argument directly without invoking a shell.
         let (inherit_stdin, pipe_stdout, create_no_window) = match options.stream_mode {
-            DownloadStreamMode::Passthrough => (true, request.target.is_pending_upload(), false),
+            DownloadStreamMode::Passthrough => (true, request.target.is_tracked_upload(), false),
             DownloadStreamMode::RedirectStdoutToStderr => (true, true, false),
             DownloadStreamMode::CaptureSilent => (false, true, true),
         };
@@ -783,6 +790,12 @@ impl YtDlpDownloader {
             &stdout_attribution_paths,
         );
 
+        let confirmed_artifacts = match replacement {
+            Some(stage) => stage
+                .publish(confirmed_artifacts)
+                .map_err(|e| DownloadError::Io(e.to_string()))?,
+            None => confirmed_artifacts,
+        };
         Ok((
             DownloadOutcome {
                 succeeded: true,
@@ -800,14 +813,14 @@ pub struct DownloadExecutionReport {
     pub request: DownloadRequest,
     /// Downloader outcome and confirmed artifact paths.
     pub outcome: DownloadOutcome,
-    /// Whether a pending upload was transitioned to `downloaded`.
+    /// Whether a tracked upload was transitioned to `downloaded`.
     pub marked_downloaded: bool,
 }
 
-/// Resolves preset/target inputs, executes the download, and updates pending upload status.
+/// Resolves preset/target inputs, executes the download, and updates tracked upload status.
 ///
-/// Direct URL downloads never modify upload status even when the URL matches a pending upload.
-/// Pending upload downloads update status only when `yt-dlp` succeeds and at least one output
+/// Direct URL downloads never modify upload status even when the URL matches a tracked upload.
+/// Tracked upload downloads update status only when `yt-dlp` succeeds and at least one output
 /// artifact is confirmed.
 pub fn execute_download(
     storage: &dyn Storage,
@@ -829,16 +842,23 @@ pub fn resolve_download_request(
 ) -> Result<DownloadRequest, AppError> {
     let target = match input.target {
         DownloadTargetInput::Url(url) => DownloadTarget::DirectUrl { url },
-        DownloadTargetInput::Upload(upload_id) => {
+        DownloadTargetInput::Upload(upload_id) | DownloadTargetInput::Redownload(upload_id) => {
             let upload = storage.get_upload(upload_id)?;
-            if upload.status != UploadStatus::Pending {
+            let redownload = matches!(input.target, DownloadTargetInput::Redownload(_));
+            if redownload && upload.status != UploadStatus::Downloaded {
+                return Err(DownloadError::InvalidArguments {
+                    reason: format!("Upload {upload_id} has not been downloaded yet"),
+                }
+                .into());
+            }
+            if !redownload && upload.status == UploadStatus::Downloaded {
                 return Err(StorageError::UploadNotPending {
                     upload_id,
                     status: upload.status,
                 }
                 .into());
             }
-            DownloadTarget::PendingUpload { upload }
+            DownloadTarget::TrackedUpload { upload }
         }
     };
 
@@ -864,7 +884,7 @@ pub fn resolve_download_request(
 }
 
 /// Resolves preset/target inputs, executes the download with explicit stream options, and updates
-/// pending upload status.
+/// tracked upload status.
 pub fn execute_download_with_options(
     storage: &dyn Storage,
     downloader: &dyn Downloader,
@@ -876,7 +896,7 @@ pub fn execute_download_with_options(
 }
 
 /// Executes an already-resolved [`DownloadRequest`] with explicit stream options and updates
-/// pending upload status when artifacts are confirmed.
+/// tracked upload status when artifacts are confirmed.
 pub fn execute_resolved_download_with_options(
     storage: &dyn Storage,
     downloader: &dyn Downloader,
@@ -887,7 +907,7 @@ pub fn execute_resolved_download_with_options(
 }
 
 /// Executes an already-resolved [`DownloadRequest`] with explicit stream options and optional
-/// child-process tracking for reservation reconciliation, updating pending upload status when
+/// child-process tracking for reservation reconciliation, updating tracked upload status when
 /// artifacts are confirmed.
 pub fn execute_resolved_download_with_tracking(
     storage: &dyn Storage,
@@ -906,7 +926,7 @@ pub(crate) fn complete_download(
     outcome: DownloadOutcome,
 ) -> Result<DownloadExecutionReport, AppError> {
     let marked_downloaded = match &request.target {
-        DownloadTarget::PendingUpload { upload } if outcome.should_mark_downloaded() => {
+        DownloadTarget::TrackedUpload { upload } if outcome.should_mark_downloaded() => {
             storage.mark_upload_downloaded(upload.id)?;
             true
         }
@@ -1843,7 +1863,7 @@ fn ensure_no_media_to_stdout_with_env(
         .as_ref()
         .map_or_else(|| "preset".to_owned(), |name| format!("preset '{name}'"));
 
-    if request.target.is_pending_upload() {
+    if request.target.is_tracked_upload() {
         state.scan_tokens(&request.preset_args, &preset_label, false);
         state.scan_tokens(&request.extra_args, "command-line arguments", false);
     } else {
@@ -2392,6 +2412,8 @@ fn print_template_implies_simulate(template: &str) -> bool {
 
 #[derive(Debug, Clone)]
 struct OutputPathHints {
+    home: Option<PathBuf>,
+    escapes_stage: bool,
     explicit_dirs: Vec<PathBuf>,
     output_templates: Vec<OutputTemplateSpec>,
 }
@@ -2496,12 +2518,22 @@ impl OutputPathHints {
             }
         }
 
+        let mut escapes_stage = path_entries
+            .iter()
+            .any(|(kind, _)| !matches!(kind.as_deref(), None | Some("home")));
         let mut output_templates = Vec::new();
         for raw in raw_outputs {
             if raw == "-" || raw.trim().is_empty() {
                 continue;
             }
             let (kind, template) = split_yt_dlp_type_prefix(&raw);
+            escapes_stage |= template.starts_with(['~', '$'])
+                || Path::new(template).components().any(|c| {
+                    !matches!(
+                        c,
+                        std::path::Component::Normal(_) | std::path::Component::CurDir
+                    )
+                });
             if matches!(
                 kind.as_deref(),
                 Some("thumbnail" | "description" | "infojson")
@@ -2520,6 +2552,8 @@ impl OutputPathHints {
         }
 
         Self {
+            home: home_dir,
+            escapes_stage,
             explicit_dirs,
             output_templates,
         }
@@ -2651,7 +2685,7 @@ fn confirm_reported_artifacts(
         if !is_valid_artifact_file(&candidate.path, mode) {
             continue;
         }
-        if let DownloadTarget::PendingUpload { upload } = target
+        if let DownloadTarget::TrackedUpload { upload } = target
             && !candidate_matches_upload(&candidate, upload, &path_hints.output_templates)
         {
             continue;
@@ -3236,9 +3270,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn redownload_stages_until_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("clip.mp4");
+        fs::write(&file, b"original").unwrap();
+        for success in [false, true] {
+            let mut request = pending_request(vec![], vec![]);
+            let DownloadTarget::TrackedUpload { upload } = &mut request.target else {
+                unreachable!()
+            };
+            upload.status = UploadStatus::Downloaded;
+            let stage = Replacement::prepare(&mut request, dir.path())
+                .unwrap()
+                .unwrap();
+            let staged = stage.path().join("clip.mp4");
+            fs::write(&staged, b"new").unwrap();
+            assert_eq!(fs::read(&file).unwrap(), b"original");
+            if success {
+                assert_eq!(
+                    stage.publish(vec![staged.canonicalize().unwrap()]).unwrap(),
+                    vec![file.clone()]
+                );
+                assert_eq!(fs::read(&file).unwrap(), b"new");
+            } else {
+                drop(stage);
+                assert_eq!(fs::read(&file).unwrap(), b"original");
+                assert!(!staged.exists());
+            }
+        }
+    }
     fn pending_request(preset_args: Vec<&str>, extra_args: Vec<&str>) -> DownloadRequest {
         DownloadRequest {
-            target: DownloadTarget::PendingUpload {
+            target: DownloadTarget::TrackedUpload {
                 upload: sample_upload(),
             },
             preset_name: None,

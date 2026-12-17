@@ -36,6 +36,8 @@ const KNOWN_LONG_OPTIONS: &[(&str, &str, usize)] = &[
     ("newline", "newline", 0),
     ("no-overwrites", "no-overwrites", 0),
     ("no-playlist", "no-playlist", 0),
+    ("no-download-archive", "no-download-archive", 0),
+    ("force-overwrites", "force-overwrites", 0),
     ("no-progress", "no-progress", 0),
     ("no-simulate", "no-simulate", 0),
     ("output", "output", 1),

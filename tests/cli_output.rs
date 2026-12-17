@@ -778,7 +778,7 @@ fn json_and_human_workflows_handle_all_commands_partial_refresh_and_download_str
     let dl_upload_json = parse_single_json_stdout(&dl_upload);
     assert_eq!(dl_upload_json["ok"], true);
     assert_eq!(dl_upload_json["data"]["marked_downloaded"], true);
-    assert_eq!(dl_upload_json["data"]["target"]["kind"], "pending_upload");
+    assert_eq!(dl_upload_json["data"]["target"]["kind"], "tracked_upload");
     assert_eq!(
         dl_upload_json["data"]["target"]["upload"]["status"],
         "downloaded"

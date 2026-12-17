@@ -20,6 +20,8 @@ Unfollowing removes the active follow. The creator and its uploads remain availa
 
 After a complete refresh for a creator, insert any newly discovered uploads and advance the checkpoint in the same transaction. Existing uploads retain their status. Verify by durable follow ID and checkpoint (alongside follow time) that the active follow still matches the one used for fetching before committing the refresh, so a same-second unfollow and re-follow is always rejected as stale.
 
-For a download tied to a pending upload, update its status only after the downloader succeeds and Siphon confirms an output artifact for that upload.
+Pump pages through uploads by descending publication time and local ID. Composite indexes support this order globally and when restricted by creator, status or both.
+
+Only pending uploads can be ignored. Unignore restores pending status. Manual downloads accept pending and ignored uploads. Mark them downloaded only after a confirmed output. A redownload keeps downloaded status. Failure and cancellation preserve the original status.
 
 Exclusive concurrency slots (`refresh` per database and `upload_download` per upload) are shared by foreground and background operations in `operation_reservations`; direct URL downloads take no slot. When a previous owner process is confirmed gone, conditional reconciliation matches the observed fencing token so stale writers or racing reconcilers never mutate newer ownership.

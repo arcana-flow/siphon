@@ -17,7 +17,7 @@ use crate::refresh::RefreshCookiePolicy;
     name = "siphon",
     version,
     about = "Follow Bilibili creators, track new uploads, and download media via yt-dlp",
-    long_about = "Siphon tracks followed Bilibili creators, records newly discovered uploads in a local SQLite database, and downloads media or pending uploads using yt-dlp and reusable presets.",
+    long_about = "Siphon tracks followed Bilibili creators, records newly discovered uploads in a local SQLite database, and downloads media or tracked uploads using yt-dlp and reusable presets.",
     arg_required_else_help = true,
     propagate_version = true
 )]
@@ -96,7 +96,7 @@ pub enum Command {
     /// Inspect or ignore tracked creator uploads.
     Upload(UploadCommandArgs),
 
-    /// Download media from a URL or a pending upload via yt-dlp.
+    /// Download media from a URL or a tracked upload via yt-dlp.
     Download(DownloadArgs),
 
     /// Manage reusable yt-dlp download presets and the active default preset.
@@ -219,6 +219,11 @@ pub enum UploadCommand {
     /// List pending uploads awaiting download or ignore.
     List,
 
+    /// Restore an ignored upload to pending.
+    Unignore {
+        /// Local upload ID to restore.
+        id: UploadId,
+    },
     /// Mark a pending upload as ignored.
     Ignore {
         /// Local upload ID to ignore.
@@ -230,10 +235,13 @@ pub enum UploadCommand {
 /// Arguments for `siphon download <URL>` / `siphon download --upload <ID>`.
 #[derive(Debug, Clone, Args, PartialEq, Eq)]
 #[command(
-    long_about = "Download media directly from a URL or from a pending tracked upload via yt-dlp.\n\nPreset arguments are passed to yt-dlp first, followed by any one-off arguments supplied after `--` in exact order. Use `--no-preset` before `--` to omit preset arguments.\n\nDirect URL downloads follow yt-dlp playlist behavior and leave tracked upload statuses unchanged. `--upload <ID>` restricts the download to that single upload and marks it as downloaded only if yt-dlp succeeds and an output artifact is confirmed."
+    long_about = "Download media directly from a URL or from a tracked upload via yt-dlp.\n\nPreset arguments are passed to yt-dlp first, followed by any one-off arguments supplied after `--` in exact order. Use `--no-preset` before `--` to omit preset arguments.\n\nDirect URL downloads follow yt-dlp playlist behavior and leave tracked upload statuses unchanged. `--upload <ID>` restricts the download to that single upload and marks it as downloaded only if yt-dlp succeeds and an output artifact is confirmed."
 )]
 pub struct DownloadArgs {
-    /// Target URL or pending upload ID (mutually exclusive, one required).
+    /// Fetch a downloaded upload again, replacing files only after success.
+    #[arg(long, requires = "upload")]
+    pub redownload: bool,
+    /// Target URL or tracked upload ID (mutually exclusive, one required).
     #[command(flatten)]
     pub target: DownloadTargetArgs,
 
@@ -267,6 +275,7 @@ impl DownloadArgs {
     pub fn to_plan_input(&self) -> Result<DownloadPlanInput, ValidationError> {
         let target = match (&self.target.url, self.target.upload) {
             (Some(url), None) => DownloadTargetInput::Url(url.clone()),
+            (None, Some(id)) if self.redownload => DownloadTargetInput::Redownload(id),
             (None, Some(upload_id)) => DownloadTargetInput::Upload(upload_id),
             // Enforced by `DownloadTargetArgs`'s required mutually-exclusive group.
             _ => {
@@ -301,7 +310,7 @@ pub struct DownloadTargetArgs {
     #[arg(value_name = "URL", value_parser = parse_non_empty_url)]
     pub url: Option<String>,
 
-    /// Local ID of a pending upload to download and mark as downloaded on success.
+    /// Local ID of a tracked upload to download and mark as downloaded on success.
     #[arg(long, value_name = "ID")]
     pub upload: Option<UploadId>,
 }

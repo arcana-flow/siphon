@@ -5,7 +5,7 @@ use crate::background::{
     query_job_status_with_reconcile, submit_background_download, submit_background_refresh,
 };
 use crate::cli::{Cli, Command, CreatorCommand, JobCommand, PresetCommand, UploadCommand};
-use crate::domain::{Timestamp, UploadStatus};
+use crate::domain::Timestamp;
 use crate::download::{
     DownloadExecutionOptions, DownloadExecutionReport, DownloadOutcome, DownloadPlanInput,
     DownloadRequest, DownloadTarget, complete_download, resolve_download_request,
@@ -221,9 +221,12 @@ fn execute_upload(
             let uploads = storage.list_pending_uploads()?;
             Ok(CommandResult::UploadsListed(uploads))
         }
+        UploadCommand::Unignore { id } => Ok(CommandResult::UploadStatusChanged(
+            storage.unignore_upload(id)?,
+        )),
         UploadCommand::Ignore { id } => {
             let upload = storage.mark_upload_ignored(id)?;
-            Ok(CommandResult::UploadIgnored(upload))
+            Ok(CommandResult::UploadStatusChanged(upload))
         }
     }
 }
@@ -265,14 +268,14 @@ pub(crate) fn download_foreground(
 
     let db_path = storage.database_path();
     let (_reservation_guard, tracking) = match (&request.target, storage.job_store()) {
-        (DownloadTarget::PendingUpload { upload }, Some(job_store)) => {
+        (DownloadTarget::TrackedUpload { upload }, Some(job_store)) => {
             let guard = acquire_reservation_with_reconcile(
                 job_store,
                 db_path,
                 OperationSlot::UploadDownload(upload.id),
             )?;
             let current = storage.get_upload(upload.id)?;
-            if current.status != UploadStatus::Pending {
+            if current.status != upload.status {
                 return Err(StorageError::UploadNotPending {
                     upload_id: upload.id,
                     status: current.status,
@@ -285,7 +288,7 @@ pub(crate) fn download_foreground(
                 owner: guard.owner().clone(),
                 execution_mode: ExecutionMode::Foreground,
             };
-            request.target = DownloadTarget::PendingUpload { upload: current };
+            request.target = DownloadTarget::TrackedUpload { upload: current };
             request.validate()?;
             (Some(guard), Some(tracker))
         }
@@ -299,7 +302,7 @@ pub(crate) fn download_foreground(
             DownloadTarget::DirectUrl { url } => {
                 format!("downloader reported an unsuccessful outcome for {url}")
             }
-            DownloadTarget::PendingUpload { upload } => {
+            DownloadTarget::TrackedUpload { upload } => {
                 format!(
                     "downloader reported an unsuccessful outcome for upload {} ({}); status remains {}",
                     upload.id, upload.title, upload.status

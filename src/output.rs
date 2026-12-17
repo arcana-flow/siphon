@@ -419,7 +419,7 @@ pub enum CommandResult {
     /// Result of `siphon upload list`.
     UploadsListed(Vec<Upload>),
     /// Result of `siphon upload ignore <ID>`.
-    UploadIgnored(Upload),
+    UploadStatusChanged(Upload),
     /// Result of `siphon download ...`.
     Downloaded(DownloadExecutionReport),
     /// Result of `siphon preset add <NAME> -- <ARGS>`.
@@ -459,7 +459,7 @@ impl CommandResult {
             Self::UploadsListed(uploads) => serde_json::to_value(UploadListData {
                 uploads: uploads.iter().map(UploadDto::from_domain).collect(),
             }),
-            Self::UploadIgnored(upload) => serde_json::to_value(UploadIgnoredData {
+            Self::UploadStatusChanged(upload) => serde_json::to_value(UploadStatusChangedData {
                 upload: UploadDto::from_domain(upload),
             }),
             Self::Downloaded(report) => serde_json::to_value(DownloadData::from_report(report)),
@@ -517,7 +517,7 @@ impl CommandResult {
                 options.stdout_tty,
                 options.stdout_color,
             )),
-            Self::UploadIgnored(upload) => CommandOutput::from_stdout(render_upload_ignored(
+            Self::UploadStatusChanged(upload) => CommandOutput::from_stdout(render_upload_status(
                 upload,
                 options.stdout_tty,
                 options.stdout_color,
@@ -1063,7 +1063,7 @@ struct UploadListData {
 }
 
 #[derive(Debug, Serialize)]
-struct UploadIgnoredData {
+struct UploadStatusChangedData {
     upload: UploadDto,
 }
 
@@ -1071,7 +1071,7 @@ struct UploadIgnoredData {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum DownloadTargetDto {
     DirectUrl { url: String },
-    PendingUpload { upload: UploadDto },
+    TrackedUpload { upload: UploadDto },
 }
 
 #[derive(Debug, Serialize)]
@@ -1089,13 +1089,13 @@ impl DownloadData {
     fn from_report(report: &DownloadExecutionReport) -> Self {
         let target = match &report.request.target {
             DownloadTarget::DirectUrl { url } => DownloadTargetDto::DirectUrl { url: url.clone() },
-            DownloadTarget::PendingUpload { upload } => {
+            DownloadTarget::TrackedUpload { upload } => {
                 let effective_status = if report.marked_downloaded {
                     UploadStatus::Downloaded
                 } else {
                     upload.status
                 };
-                DownloadTargetDto::PendingUpload {
+                DownloadTargetDto::TrackedUpload {
                     upload: UploadDto::from_domain_with_status(upload, effective_status),
                 }
             }
@@ -1635,11 +1635,16 @@ fn render_uploads_list(uploads: &[Upload], is_tty: bool, color: bool) -> String 
     )
 }
 
-fn render_upload_ignored(upload: &Upload, is_tty: bool, color: bool) -> String {
+fn render_upload_status(upload: &Upload, is_tty: bool, color: bool) -> String {
+    let label = if upload.status == UploadStatus::Pending {
+        "Restored"
+    } else {
+        "Ignored"
+    };
     if !is_tty {
-        return format!("Ignored upload {} ({})\n", upload.id, upload.title);
+        return format!("{label} upload {} ({})\n", upload.id, upload.title);
     }
-    let badge = style_badge("Ignored", ANSI_YELLOW, color);
+    let badge = style_badge(label, ANSI_YELLOW, color);
     format!(
         "{badge} upload {} ({})\n",
         upload.id,
@@ -1665,7 +1670,7 @@ fn render_download_summary(report: &DownloadExecutionReport, is_tty: bool, color
                 )
             }
         }
-        DownloadTarget::PendingUpload { upload } => {
+        DownloadTarget::TrackedUpload { upload } => {
             if report.marked_downloaded {
                 (
                     format!(
@@ -1679,8 +1684,8 @@ fn render_download_summary(report: &DownloadExecutionReport, is_tty: bool, color
             } else {
                 (
                     format!(
-                        "Finished upload {} ({}) without confirmed output artifact; status remains pending",
-                        upload.id, upload.title
+                        "Finished upload {} ({}) without confirmed output artifact; status remains {}",
+                        upload.id, upload.title, upload.status
                     ),
                     ANSI_YELLOW,
                 )

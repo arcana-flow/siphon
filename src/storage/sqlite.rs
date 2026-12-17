@@ -52,7 +52,16 @@ impl SqliteStorage {
                 resolved_path.display()
             ))
         })?;
+        // Concurrent WAL initialization can return SQLITE_PROTOCOL on Windows.
+        // Only serialize the initial pragma calls, never queries or transactions.
+        #[cfg(windows)]
+        let wal_guard = {
+            static WAL_INIT: Mutex<()> = Mutex::new(());
+            WAL_INIT.lock().unwrap_or_else(|err| err.into_inner())
+        };
         configure_connection(&conn, true)?;
+        #[cfg(windows)]
+        drop(wal_guard);
         migrations::apply(&mut conn)?;
         let canonical_path = std::fs::canonicalize(&resolved_path).map_err(|err| {
             StorageError::Backend(format!(
@@ -429,6 +438,9 @@ impl Storage for SqliteStorage {
         self.transition_upload_status(upload_id, UploadStatus::Ignored)
     }
 
+    fn unignore_upload(&self, id: UploadId) -> Result<Upload, StorageError> {
+        self.transition_upload_status(id, UploadStatus::Pending)
+    }
     fn mark_upload_downloaded(&self, upload_id: UploadId) -> Result<Upload, StorageError> {
         self.transition_upload_status(upload_id, UploadStatus::Downloaded)
     }
@@ -713,7 +725,11 @@ impl SqliteStorage {
             .map_err(map_sqlite_err)?;
 
         let mut upload = fetch_upload(&tx, upload_id)?;
-        if upload.status != UploadStatus::Pending {
+        if !match next_status {
+            UploadStatus::Pending => upload.status == UploadStatus::Ignored,
+            UploadStatus::Ignored => upload.status == UploadStatus::Pending,
+            UploadStatus::Downloaded => true,
+        } {
             return Err(StorageError::UploadNotPending {
                 upload_id,
                 status: upload.status,
@@ -722,8 +738,12 @@ impl SqliteStorage {
 
         let updated = tx
             .execute(
-                "UPDATE uploads SET status = ?1 WHERE id = ?2 AND status = 'pending'",
-                params![next_status.as_str(), upload_id.as_i64()],
+                "UPDATE uploads SET status = ?1 WHERE id = ?2 AND status = ?3",
+                params![
+                    next_status.as_str(),
+                    upload_id.as_i64(),
+                    upload.status.as_str()
+                ],
             )
             .map_err(map_sqlite_err)?;
         if updated != 1 {

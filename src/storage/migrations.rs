@@ -177,7 +177,15 @@ pub const LATEST_SCHEMA_VERSION: i64 = 2;
 
 /// Applies all built-in Siphon migrations to `conn` if not already applied.
 pub fn apply(conn: &mut Connection) -> Result<(), StorageError> {
-    apply_migrations(conn, MIGRATIONS)
+    apply_migrations(conn, MIGRATIONS)?;
+    retry_sqlite_on_busy("create upload list indexes", || {
+        conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS uploads_published ON uploads(published_at, id);
+         CREATE INDEX IF NOT EXISTS uploads_creator_published ON uploads(creator_id, published_at, id);
+         CREATE INDEX IF NOT EXISTS uploads_status_published ON uploads(status, published_at, id);
+         CREATE INDEX IF NOT EXISTS uploads_creator_status_published ON uploads(creator_id, status, published_at, id);",
+    )
+    })
 }
 
 /// Applies an explicit migration sequence to `conn` inside an immediate transaction.

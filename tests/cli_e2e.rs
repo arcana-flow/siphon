@@ -832,9 +832,20 @@ fn full_readme_workflows_run_end_to_end_through_siphon_binary() {
     assert_eq!(re_ignore_02.status.code(), Some(1));
     assert!(stderr_str(&re_ignore_02).contains("is ignored, expected pending"));
 
+    assert!(
+        runner
+            .run_with_db_flag(&["upload", "unignore", &id_02])
+            .status
+            .success()
+    );
+    assert!(
+        runner
+            .run_with_db_flag(&["upload", "ignore", &id_02])
+            .status
+            .success()
+    );
     let dl_ignored = runner.run_with_db_flag(&["download", "--upload", &id_02]);
-    assert_eq!(dl_ignored.status.code(), Some(1));
-    assert!(stderr_str(&dl_ignored).contains("is ignored, expected pending"));
+    assert!(dl_ignored.status.success(), "{}", stderr_str(&dl_ignored));
 
     // Direct URL matching pending upload leaves it pending; stdout stays pure yt-dlp output.
     let direct_matching =
@@ -877,6 +888,12 @@ fn full_readme_workflows_run_end_to_end_through_siphon_binary() {
     assert!(stderr_str(&redl_32).contains("is downloaded, expected pending"));
     assert_eq!(read_stub_log(&log_path).len(), logs_before_redl);
 
+    let original_path = work_dir.join("Stub Video [BV1e2e0032].mp4");
+    let expected = fs::read(&original_path).unwrap();
+    fs::write(&original_path, b"old").unwrap();
+    let forced = runner.run_with_db_flag(&["download", "--upload", &id_32, "--redownload"]);
+    assert!(forced.status.success(), "{}", stderr_str(&forced));
+    assert_eq!(fs::read(&original_path).unwrap(), expected);
     // 6. Subtitle-only downloads on pending upload: missing subs stays pending, saved sub marks downloaded.
     let sub_missing = runner.run_raw(
         &[

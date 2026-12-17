@@ -122,9 +122,9 @@ pub trait Storage: Send + Sync {
     /// Fails with [`StorageError::UploadNotPending`] if the upload is not currently `pending`.
     fn mark_upload_ignored(&self, upload_id: UploadId) -> Result<Upload, StorageError>;
 
-    /// Transitions a pending upload to [`UploadStatus::Downloaded`](crate::domain::UploadStatus::Downloaded).
-    ///
-    /// Fails with [`StorageError::UploadNotPending`] if the upload is not currently `pending`.
+    /// Restore an ignored upload to pending.
+    fn unignore_upload(&self, upload_id: UploadId) -> Result<Upload, StorageError>;
+    /// Record a confirmed download.
     fn mark_upload_downloaded(&self, upload_id: UploadId) -> Result<Upload, StorageError>;
 
     /// Saves a new custom download preset with ordered `yt-dlp` arguments.
@@ -223,6 +223,9 @@ impl Storage for UnimplementedStorage {
         Err(StorageError::NotImplemented)
     }
 
+    fn unignore_upload(&self, _: UploadId) -> Result<Upload, StorageError> {
+        Err(StorageError::NotImplemented)
+    }
     fn mark_upload_downloaded(&self, _upload_id: UploadId) -> Result<Upload, StorageError> {
         Err(StorageError::NotImplemented)
     }

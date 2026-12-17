@@ -259,12 +259,10 @@ fn upload_identity_url_updates_and_status_transitions_are_preserved() {
     storage.mark_upload_ignored(u1.id).unwrap();
     storage.mark_upload_downloaded(u2.id).unwrap();
     assert_eq!(
-        storage.mark_upload_downloaded(u1.id).unwrap_err(),
-        StorageError::UploadNotPending {
-            upload_id: u1.id,
-            status: UploadStatus::Ignored,
-        }
+        storage.unignore_upload(u1.id).unwrap().status,
+        UploadStatus::Pending
     );
+    storage.mark_upload_ignored(u1.id).unwrap();
     assert_eq!(
         storage.mark_upload_ignored(u2.id).unwrap_err(),
         StorageError::UploadNotPending {

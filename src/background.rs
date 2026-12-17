@@ -372,7 +372,7 @@ pub fn submit_background_download(
             // Ensure the display-safe target URL can be redacted and persisted safely before spawning.
             let _ = DisplayUrl::sanitize(url)?;
         }
-        DownloadTarget::PendingUpload { upload } => {
+        DownloadTarget::TrackedUpload { upload } => {
             ensure_slot_available_with_reconcile(
                 job_store,
                 Some(&db_path),
@@ -915,7 +915,7 @@ fn prepare_worker() -> Result<PreparedWorker, AppError> {
                         JobKind::DirectDownload,
                     )
                 }
-                DownloadTarget::PendingUpload { upload } => {
+                DownloadTarget::TrackedUpload { upload } => {
                     let display = DisplayUrl::sanitize(&upload.url).ok();
                     (
                         JobTarget::UploadDownload {
@@ -946,7 +946,7 @@ fn prepare_worker() -> Result<PreparedWorker, AppError> {
             )?;
             let lease_guard = StartupLeaseGuard::new(&storage, started.lease, kind);
 
-            if let DownloadTarget::PendingUpload { upload } = &request.target {
+            if let DownloadTarget::TrackedUpload { upload } = &request.target {
                 let current_upload = match storage.get_upload(upload.id) {
                     Ok(found) => found,
                     Err(err) => {
@@ -955,7 +955,7 @@ fn prepare_worker() -> Result<PreparedWorker, AppError> {
                         return Err(app_err);
                     }
                 };
-                if current_upload.status != UploadStatus::Pending {
+                if current_upload.status != upload.status {
                     let app_err: AppError = StorageError::UploadNotPending {
                         upload_id: current_upload.id,
                         status: current_upload.status,
@@ -965,7 +965,7 @@ fn prepare_worker() -> Result<PreparedWorker, AppError> {
                     return Err(app_err);
                 }
                 display_url = DisplayUrl::sanitize(&current_upload.url).ok();
-                request.target = DownloadTarget::PendingUpload {
+                request.target = DownloadTarget::TrackedUpload {
                     upload: current_upload,
                 };
                 if let Err(err) = request.validate() {
@@ -1179,7 +1179,7 @@ fn execute_download_worker(
                             .map_or("target URL", DisplayUrl::as_str);
                         format!("[download_unsuccessful] downloader did not succeed for {shown}")
                     }
-                    DownloadTarget::PendingUpload { upload } => format!(
+                    DownloadTarget::TrackedUpload { upload } => format!(
                         "[download_unsuccessful] downloader did not succeed for upload {} (status remains {})",
                         upload.id, upload.status
                     ),
@@ -1200,7 +1200,7 @@ fn execute_download_worker(
             }
 
             let marked_downloaded = match &request.target {
-                DownloadTarget::PendingUpload { upload } if outcome.should_mark_downloaded() => {
+                DownloadTarget::TrackedUpload { upload } if outcome.should_mark_downloaded() => {
                     match storage.mark_upload_downloaded(upload.id) {
                         Ok(_) => true,
                         Err(err) => {
@@ -1527,7 +1527,7 @@ impl EncodedUpload {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum EncodedDownloadTarget {
     DirectUrl { url: String },
-    PendingUpload { upload: EncodedUpload },
+    TrackedUpload { upload: EncodedUpload },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1545,7 +1545,7 @@ impl EncodedDownloadRequest {
             DownloadTarget::DirectUrl { url } => {
                 EncodedDownloadTarget::DirectUrl { url: url.clone() }
             }
-            DownloadTarget::PendingUpload { upload } => EncodedDownloadTarget::PendingUpload {
+            DownloadTarget::TrackedUpload { upload } => EncodedDownloadTarget::TrackedUpload {
                 upload: EncodedUpload::from_domain(upload),
             },
         };
@@ -1564,7 +1564,7 @@ impl EncodedDownloadRequest {
     fn into_domain(self) -> Result<DownloadRequest, AppError> {
         let target = match self.target {
             EncodedDownloadTarget::DirectUrl { url } => DownloadTarget::DirectUrl { url },
-            EncodedDownloadTarget::PendingUpload { upload } => DownloadTarget::PendingUpload {
+            EncodedDownloadTarget::TrackedUpload { upload } => DownloadTarget::TrackedUpload {
                 upload: upload.into_domain()?,
             },
         };

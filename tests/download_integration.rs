@@ -297,6 +297,9 @@ impl Storage for TestStorage {
         Ok(upload.clone())
     }
 
+    fn unignore_upload(&self, _: UploadId) -> Result<Upload, StorageError> {
+        Err(StorageError::NotImplemented)
+    }
     fn mark_upload_downloaded(&self, upload_id: UploadId) -> Result<Upload, StorageError> {
         let mut guard = self.state.lock().unwrap();
         let upload = guard
@@ -1316,7 +1319,7 @@ fn process_failure_and_missing_binary_leave_upload_pending() {
     let missing_bin = ws.path().join("nonexistent-yt-dlp-binary");
     let missing_downloader = YtDlpDownloader::with_binary(&missing_bin).with_working_dir(&work_dir);
     let req = siphon::download::DownloadRequest {
-        target: DownloadTarget::PendingUpload {
+        target: DownloadTarget::TrackedUpload {
             upload: upload.clone(),
         },
         preset_name: None,

@@ -265,6 +265,9 @@ impl Storage for InMemoryStorage {
         Ok(upload.clone())
     }
 
+    fn unignore_upload(&self, _: UploadId) -> Result<Upload, StorageError> {
+        Err(StorageError::NotImplemented)
+    }
     fn mark_upload_downloaded(&self, upload_id: UploadId) -> Result<Upload, StorageError> {
         let mut guard = self.state.lock().unwrap();
         let upload = guard

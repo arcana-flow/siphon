@@ -94,12 +94,16 @@ impl Siphon {
         self.storage.mark_upload_ignored(id)
     }
 
-    /// Downloads a URL or pending upload with silent output.
+    /// Return an ignored upload to pending.
+    pub fn unignore_upload(&self, id: UploadId) -> Result<Upload, StorageError> {
+        self.storage.unignore_upload(id)
+    }
+    /// Downloads a URL or tracked upload with silent output.
     pub fn download(&self, plan: DownloadPlanInput) -> Result<DownloadExecutionReport, AppError> {
         self.download_with_output(plan, DownloadOutput::default())
     }
 
-    /// Downloads a URL or pending upload, streaming output to the supplied writers.
+    /// Downloads a URL or tracked upload, streaming output to the supplied writers.
     /// A writer error is reported after recording any confirmed upload download.
     pub fn download_with_output(
         &self,

@@ -112,6 +112,10 @@ fn fresh_database_creates_tables_indexes_pragmas_and_initial_defaults() {
         "idx_jobs_state_id",
         "idx_uploads_creator_id",
         "idx_uploads_status_id",
+        "uploads_published",
+        "uploads_creator_published",
+        "uploads_status_published",
+        "uploads_creator_status_published",
     ]
     .into_iter()
     .map(str::to_owned)

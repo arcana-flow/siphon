@@ -10,7 +10,8 @@ Siphon is a Rust CLI rewrite of `mrm`.
 - Refresh each creator independently. Fetch all pages up to the previous refresh boundary, or until the platform returns no more uploads, then save the discovered uploads and advance the checkpoint in one database transaction. A failed refresh leaves that creator's checkpoint unchanged and allows other creators to finish.
 - Identify each upload by its platform and platform-assigned ID. Refreshes preserve the status of known uploads, even if their URLs change. A reupload with a new platform ID is a separate upload.
 - Download media directly with `siphon download <URL>` without following its creator.
-- A download started from a pending upload marks it as downloaded only if `yt-dlp` succeeds and Siphon confirms an output artifact for that upload. A simulation leaves it pending. A subtitle-only download counts when it saves a subtitle. Direct downloads leave upload status unchanged, even when the URL matches a pending upload.
+- A download started from a pending or ignored upload marks it as downloaded only if `yt-dlp` succeeds and Siphon confirms an output artifact for that upload. A simulation preserves its status. A subtitle-only download counts when it saves a subtitle. Direct downloads leave upload status unchanged, even when the URL matches a pending upload.
+- Redownload stages files in the destination directory. Use relative output templates and one home folder. Absolute templates and separate per-type folders are rejected to protect existing files.
 - Direct downloads follow `yt-dlp` playlist behavior, including options supplied through presets or after `--`. `siphon download --upload <ID>` is limited to the selected upload.
 - Save multiple named download presets, each with its own arguments, and select one as the default. `yt-dlp` is the sole download tool in v1.
 - The built-in `video` preset is the initial default and downloads video with audio. Install `yt-dlp` to use it. You can select another preset as the default.
@@ -29,7 +30,9 @@ Siphon is a Rust CLI rewrite of `mrm`.
 | `siphon upload list` | List pending uploads. |
 | `siphon upload ignore <ID>` | Mark an upload as ignored. |
 | `siphon download <URL>` | Download directly from a URL. |
-| `siphon download --upload <ID>` | Download a pending upload and update its status on success. |
+| `siphon upload unignore <ID>` | Return an ignored upload to pending. |
+| `siphon download --upload <ID>` | Download a pending or ignored upload and mark it downloaded on success. |
+| `siphon download --upload <ID> --redownload` | Fetch a downloaded upload again using current settings. Replace matching files only on success. |
 | `siphon preset add <NAME> -- <ARGS>` | Save a named download preset. |
 | `siphon preset list` | List download presets. |
 | `siphon preset remove <NAME>` | Remove a download preset. |
